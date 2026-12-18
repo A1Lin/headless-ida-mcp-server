@@ -1,7 +1,7 @@
 """MCP-server-level tests against REAL idalib workers (stdio, SSE, streamable-http).
 
 Closes the gap left by the FAKE-only end-to-end suite: the actual server
-process — FastMCP tool dispatch, the lifespan shutdown under uvicorn (SSE,
+process — FastMCP tool dispatch, the serving-loop shutdown under uvicorn (SSE,
 streamable-http) and stdio_client (stdio), and orphan-freedom after the
 server exits — had never run with real IDA workers.
 
@@ -199,7 +199,7 @@ async def test_mcp_server_real_ida(transport):
     async with open_client(transport) as client:
         await exercise_real_session(client)
     # server is gone (stdio: client terminates it; sse: we terminated it) —
-    # uvicorn/stdio lifespan shutdown_all must have reaped every worker
+    # uvicorn/stdio serving-loop shutdown_all must have reaped every worker
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         leaked = worker_pids() - before
@@ -510,6 +510,100 @@ async def test_default_transport_is_streamable_http():
                 assert len(tools) == 21
 
 
+@pytest.mark.parametrize("transport", HTTP_TRANSPORTS)
+async def test_client_disconnect_does_not_shut_down_manager(transport):
+    """Regression: FastMCP's user lifespan runs once PER MCP SESSION in
+    streamable-http/SSE mode — the old lifespan-based shutdown_all() made
+    any clean client disconnect (session DELETE on exit) kill every live
+    worker and reject all later opens with "session manager is shutting
+    down". Cleanup now lives in main()'s serving-loop finally; a clean
+    disconnect must leave the manager fully usable for the next client."""
+    async with server_for(transport) as port:
+        # client #1: connect, initialize, exit CLEANLY (terminates the session)
+        async with client_for(port, transport) as c1:
+            tools = {t.name for t in (await c1.list_tools()).tools}
+            assert len(tools) == 21
+        # client #2 on the SAME server: opening must still work
+        async with client_for(port, transport) as c2:
+            r = await c2.call_tool("open_session", {"path": LIBSAL})
+            text = "".join(b.text for b in r.content if getattr(b, "text", None))
+            assert not getattr(r, "isError", False), text
+            payload = json.loads(text)
+            closed = await c2.call_tool("close_session",
+                                        {"session_id": payload["session_id"], "save": False})
+            assert not getattr(closed, "isError", False)
+
+
+@pytest.mark.parametrize("transport", HTTP_TRANSPORTS)
+async def test_sigterm_graceful_shutdown_saves_and_reaps(transport, tmp_path):
+    """SIGTERM to the server process: uvicorn's graceful shutdown completes,
+    run_*_async returns NORMALLY (unlike SIGINT, no KeyboardInterrupt unwind),
+    and _serve()'s finally runs shutdown_all — the worker is saved (the
+    unsaved rename reaches the .i64) and reaped. The process then dies the
+    canonical SIGTERM death: uvicorn's capture_signals restores the default
+    handler and RE-RAISES the captured signal (unlike SIGINT — re-raised as
+    KeyboardInterrupt and intercepted by main() — a re-raised signal kills the
+    process), so the exit code is -SIGTERM AFTER the cleanup.
+    Guards the cleanup path that was re-wired when the FastMCP lifespan was
+    removed (per-session teardown regression)."""
+    work = str(tmp_path / "sigterm_http.so")
+    shutil.copy(LIBSAL, work)
+    before = worker_pids()
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "headless_ida_mcp_server", transport,
+         "--host", "127.0.0.1", "--port", str(port)],
+        cwd=REPO_ROOT, env=clean_env(),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True)
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                if proc.poll() is not None:
+                    raise RuntimeError("server died during startup")
+                await asyncio.sleep(0.2)
+        else:
+            raise RuntimeError("server never started listening")
+
+        if transport == "sse":
+            cm = sse_client(f"http://127.0.0.1:{port}/sse")
+            read, write = await cm.__aenter__()
+        else:
+            cm = streamable_http_client(f"http://127.0.0.1:{port}/mcp")
+            read, write, _session_id = await cm.__aenter__()
+        client = ClientSession(read, write)
+        await client.__aenter__()
+        try:
+            await client.initialize()
+            await _open_and_rename(client, work)
+        finally:
+            with contextlib.suppress(Exception):
+                await client.__aexit__(None, None, None)
+            with contextlib.suppress(Exception):
+                await cm.__aexit__(None, None, None)
+
+        proc.send_signal(signal.SIGTERM)
+        t0 = time.monotonic()
+        await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=120)
+        print(f"\n    server exited with code {proc.returncode} "
+              f"after {time.monotonic()-t0:.1f}s")
+        assert proc.returncode in (0, -signal.SIGTERM, 128 + signal.SIGTERM), \
+            proc.returncode
+        await _assert_clean_ctrl_c_shutdown(before, work)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+
 async def _open_and_rename(client, binary, new_name="ctrl_c_saved"):
     def text_of(result):
         for block in result.content:
@@ -606,7 +700,7 @@ async def test_ctrl_c_terminates_stdio_server_and_workers(tmp_path):
     """Ctrl+C in a terminal sends SIGINT to the whole foreground process
     group: the stdio server AND its workers all get it simultaneously. The
     workers must still save (their own KeyboardInterrupt path racing against
-    the server's lifespan shutdown_all) and nothing may leak."""
+    the server's serving-loop shutdown_all) and nothing may leak."""
     from mcp.types import LATEST_PROTOCOL_VERSION
 
     work = str(tmp_path / "ctrlc_stdio.so")
@@ -654,7 +748,7 @@ async def test_ctrl_c_terminates_stdio_server_and_workers(tmp_path):
 async def test_sigint_to_server_only_still_saves_workers(tmp_path):
     """Variant that isolates the SERVER-side rescue chain: SIGINT only to the
     server process (not the group, so workers get no direct signal). Workers
-    must still close+save via the lifespan shutdown_all (close op) and/or the
+    must still close+save via the serving-loop shutdown_all (close op) and/or the
     stdin-EOF orphan path when the server dies."""
     from mcp.types import LATEST_PROTOCOL_VERSION
 
@@ -702,7 +796,7 @@ async def test_sigint_to_server_only_still_saves_workers(tmp_path):
 @pytest.mark.parametrize("transport", HTTP_TRANSPORTS)
 async def test_ctrl_c_terminates_http_server_and_workers(transport, tmp_path):
     """Same scenario for both HTTP transports: uvicorn's own SIGINT handler
-    runs a graceful shutdown → lifespan → shutdown_all."""
+    runs a graceful shutdown → _serve()'s finally → shutdown_all."""
     work = str(tmp_path / "ctrlc_http.so")
     shutil.copy(LIBSAL, work)
     before = worker_pids()

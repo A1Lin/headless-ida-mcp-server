@@ -10,6 +10,7 @@ call time), fault injection flows through the FAKE_IDA_* environment into the
 worker processes.
 """
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -210,6 +211,41 @@ async def test_open_timeout_scales_with_file_size(manager, monkeypatch, tmp_path
     monkeypatch.setattr(session_mod, "OPEN_TIMEOUT_BASE", 60.0)
     sid = await manager.open_session(BINARY)
     assert manager.sessions[sid].state == "READY"
+    await manager.shutdown_all()
+
+
+async def test_cancelled_open_still_finishes_ready(manager, monkeypatch):
+    """Regression (HTTP client timeout/disconnect): a caller cancelled mid-open
+    must not strand the session. The open is session infrastructure — the
+    worker's reply still transitions it to READY with open_result recorded,
+    and a later open of the same path is an idempotent READY hit."""
+    monkeypatch.setenv("FAKE_IDA_SLOW_OPEN_SECONDS", "1.0")
+    task = asyncio.create_task(manager.open_session(BINARY))
+    await until(lambda: any(s.state == "STARTING" for s in manager.sessions.values()))
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    session = next(iter(manager.sessions.values()))
+    await until(lambda: session.state == "READY")
+    assert session.open_result and session.open_result["function_count"] == 2
+    sid = await manager.open_session(BINARY)      # idempotent reuse of the finished session
+    assert sid == session.id
+    await manager.shutdown_all()
+
+
+async def test_cancelled_restart_still_finishes_ready(manager, monkeypatch):
+    """Same stranding regression for restart_session: a caller cancelled
+    mid-restart leaves a session that still reaches READY on the reply."""
+    monkeypatch.setenv("FAKE_IDA_SLOW_OPEN_SECONDS", "1.0")
+    sid = await manager.open_session(BINARY)
+    await manager.close_session(sid, save=False)
+    task = asyncio.create_task(manager.restart_session(sid))
+    await until(lambda: manager.sessions[sid].state == "STARTING")
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    await until(lambda: manager.sessions[sid].state == "READY")
+    assert manager.sessions[sid].open_result
     await manager.shutdown_all()
 
 

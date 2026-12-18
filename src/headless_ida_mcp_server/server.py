@@ -15,8 +15,9 @@ Sessions survive tool calls (workers stay resident); multiple binaries can be
 open at the same time and are analyzed in parallel.
 """
 import argparse
-from contextlib import asynccontextmanager
 from typing import Optional, Annotated
+
+import anyio
 
 from mcp.server import FastMCP
 from mcp.server.fastmcp.prompts import base
@@ -27,24 +28,14 @@ from headless_ida_mcp_server.session import SessionManager, apply_cli_overrides
 sessions = SessionManager()
 
 
-@asynccontextmanager
-async def _lifespan(app):
-    """Guaranteed worker shutdown on server exit (design §5.4 main path).
-
-    Runs while the event loop is still alive (SSE/uvicorn and stdio both
-    execute the lifespan), so awaiting ``proc.wait()`` is legal here. The
-    synchronous atexit SIGTERM broadcast in session.py is only a fallback for
-    abnormal exits where the lifespan never ran.
-    """
-    try:
-        yield
-    finally:
-        await sessions.shutdown_all()
-
-
 # port default lives here (a --port flag still overrides it via settings);
 # host keeps FastMCP's own default (127.0.0.1), overridable with --host.
-mcp = FastMCP("IDA MCP Server", port=8888, lifespan=_lifespan)
+# NOTE: no FastMCP lifespan= on purpose. In streamable-http/SSE mode the user
+# lifespan runs once PER MCP SESSION (per client connection), so a clean
+# client disconnect (session DELETE on exit) would run our shutdown_all()
+# there — killing every live worker and permanently rejecting later opens
+# with "session manager is shutting down". Worker cleanup lives in _serve().
+mcp = FastMCP("IDA MCP Server", port=8888)
 
 
 # ── session lifecycle tools ─────────────────────────────────────────────────
@@ -265,6 +256,30 @@ def exploit_prompt():
     return messages
 
 
+async def _serve(transport: str) -> None:
+    """Run the MCP server, then reap every worker IN THE SAME EVENT LOOP.
+
+    Worker cleanup deliberately does NOT use the FastMCP user lifespan: in
+    streamable-http/SSE mode that lifespan runs once per MCP session (per
+    client connection), so any clean client disconnect would run
+    shutdown_all() and permanently reject later opens ("session manager is
+    shutting down" regression). Here it runs exactly once — when the server
+    process itself is done (signal, drain complete, stdio EOF) — and the
+    close ladders can still await worker saves because the serving loop is
+    alive during unwinding. The atexit SIGTERM broadcast in session.py
+    remains the fallback for abnormal exits.
+    """
+    try:
+        if transport == "stdio":
+            await mcp.run_stdio_async()
+        elif transport == "sse":
+            await mcp.run_sse_async()
+        else:
+            await mcp.run_streamable_http_async()
+    finally:
+        await sessions.shutdown_all()
+
+
 def main():
     """Run the MCP server.
 
@@ -309,16 +324,16 @@ def main():
                         max_response_bytes=args.max_response_bytes,
                         open_timeout_base=args.open_timeout_base)
     try:
-        mcp.run(transport=args.transport)
+        anyio.run(_serve, args.transport)
     except KeyboardInterrupt:
         # Graceful-shutdown completion, not a crash: uvicorn (>= 0.39) runs
-        # its full graceful shutdown — including our lifespan shutdown_all()
-        # that saves and reaps every worker — and then DELIBERATELY re-raises
-        # the captured SIGINT so the process looks like a canonical Ctrl+C
-        # death to the shell. By the time we get here cleanup has already
-        # happened, so intercept the re-raise for a clean, traceback-free
-        # exit. (The stdio transport raises KeyboardInterrupt directly during
-        # unwinding; its lifespan cleanup has also completed by then.)
+        # its full graceful shutdown and then DELIBERATELY re-raises the
+        # captured SIGINT so the process looks like a canonical Ctrl+C death
+        # to the shell. By the time the KeyboardInterrupt reaches us, _serve()'s
+        # finally has already saved and reaped every worker, so intercept the
+        # re-raise for a clean, traceback-free exit. (The stdio transport
+        # raises KeyboardInterrupt directly during unwinding; its cleanup has
+        # also completed by then.)
         logger.info("interrupted after graceful shutdown; all workers saved and reaped")
 
 if __name__ == "__main__":

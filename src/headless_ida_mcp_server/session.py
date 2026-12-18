@@ -217,6 +217,7 @@ class SessionManager:
                 shared = session.open_future
         assert session is not None
         # Wait OUTSIDE _open_lock so opens of different paths proceed in parallel.
+        cancelled = False
         try:
             ack = await asyncio.wait_for(asyncio.shield(shared), session.open_timeout)
         except asyncio.TimeoutError:
@@ -233,20 +234,62 @@ class SessionManager:
             await self._close_ladder(session, save=False, reason="crashed", send_close=False)
             raise RuntimeError(f"open failed for {apath}: {e}") from e
         except asyncio.CancelledError:
+            # The CALLER went away (HTTP client timeout/disconnect aborts the
+            # uvicorn request task). The open itself is session infrastructure:
+            # keep the pending registration alive and finish the READY
+            # transition on the future's resolution — the worker's reply must
+            # land even with no live caller left (regression: sessions used
+            # to strand in STARTING forever, the late reply dropped as unknown).
+            cancelled = True
+            shared.add_done_callback(lambda fut, s=session: self._finish_abandoned_open(s, fut))
             raise
         except Exception as e:                             # pipe broken, EOF, ...
             await self._close_ladder(session, save=False, reason="crashed", send_close=False)
             raise RuntimeError(f"open failed for {apath}: {e}") from e
         finally:
-            if session.open_rid is not None:
+            if not cancelled and session.open_rid is not None:
                 session.pending.pop(session.open_rid, None)
         if session.state == "DEAD":                       # e.g. protocol error raced the open
             raise RuntimeError(f"session {session.id} died while opening ({session.close_reason})")
-        session.state = "READY"
-        session.open_result = ack
-        logger.info("[session %d] ready: %s (image_size=%s, function_count=%s)",
-                    session.id, apath, ack.get("image_size"), ack.get("function_count"))
+        if session.state != "READY":            # an abandoned-open callback may have finished it
+            session.state = "READY"
+            session.open_result = ack
+            logger.info("[session %d] ready: %s (image_size=%s, function_count=%s)",
+                        session.id, apath, ack.get("image_size"), ack.get("function_count"))
         return session.id
+
+    def _finish_abandoned_open(self, session: Session, fut: asyncio.Future) -> None:
+        """Complete an open/restart whose every caller was cancelled mid-flight
+        (HTTP client timeout/disconnect cancels the request task). The open is
+        session infrastructure: the worker's reply must still land — transition
+        the session to READY, or reap it if the open failed. Runs as the
+        open_future's done-callback (synchronous context)."""
+        rid = session.open_rid
+        if rid is None or session.pending.get(rid) is None:
+            # not ours to finish — but retrieve a failed future so it cannot
+            # raise "exception was never retrieved" noise at GC (_fail_all_pending
+            # clears pending before failing, so this path is common there)
+            if fut.done() and not fut.cancelled():
+                fut.exception()
+            return
+        if fut.cancelled():
+            return
+        session.pending.pop(rid, None)
+        exc = fut.exception()            # also marks it retrieved (no GC noise)
+        if exc is not None:
+            # open failed with no caller left to run the ladder: reap async
+            asyncio.get_running_loop().create_task(
+                self._close_ladder(session, save=False, reason="crashed", send_close=False))
+            return
+        if session.state == "DEAD":      # a close ladder raced the reply
+            return
+        session.state = "READY"
+        session.open_result = fut.result()
+        logger.info("[session %d] ready after abandoned open: %s "
+                    "(image_size=%s, function_count=%s)",
+                    session.id, session.binary_path,
+                    session.open_result.get("image_size"),
+                    session.open_result.get("function_count"))
 
     async def call(self, session_id: int, op: str, args: dict, timeout: float | None = None) -> Any:
         """Route one op to a session's worker; end-to-end timeout (queue + write +
@@ -328,6 +371,7 @@ class SessionManager:
                     f"in session {other_id} (use that session instead)"
                 )
             await self._start(session)     # respawn + open request, same session id
+        cancelled = False
         try:
             ack = await asyncio.wait_for(asyncio.shield(session.open_future), session.open_timeout)
         except asyncio.TimeoutError:
@@ -336,16 +380,21 @@ class SessionManager:
             raise TimeoutError(f"restart of session {session_id} ({session.binary_path}) "
                                f"timed out after {session.open_timeout:.0f}s") from None
         except asyncio.CancelledError:
+            # caller cancelled mid-restart: same stranding fix as open_session
+            cancelled = True
+            session.open_future.add_done_callback(
+                lambda fut, s=session: self._finish_abandoned_open(s, fut))
             raise
         except Exception as e:
             await self._close_ladder(session, save=False, reason="crashed", send_close=False)
             raise RuntimeError(f"restart of session {session_id} failed: {e}") from e
         finally:
-            if session.open_rid is not None:
+            if not cancelled and session.open_rid is not None:
                 session.pending.pop(session.open_rid, None)
-        session.state = "READY"
-        session.open_result = ack
-        logger.info("[session %d] restarted: %s", session.id, session.binary_path)
+        if session.state != "READY":            # an abandoned-open callback may have finished it
+            session.state = "READY"
+            session.open_result = ack
+            logger.info("[session %d] restarted: %s", session.id, session.binary_path)
         return f"session {session_id} restarted ({session.binary_path})"
 
     def list_sessions(self) -> list[dict]:
@@ -365,8 +414,11 @@ class SessionManager:
         return out
 
     async def shutdown_all(self):
-        """Parallel close ladder for every live session (FastMCP lifespan and
-        atexit fallback both end up here)."""
+        """Parallel close ladder for every live session (server._serve()'s
+        finally — the one true process-exit point: signal, drain complete,
+        stdio EOF; the atexit SIGTERM broadcast in this module is the
+        abnormal-exit fallback). Must NEVER run on a client disconnect: the
+        FastMCP user lifespan is per-MCP-session in streamable/SSE mode."""
         self._shutting_down = True
         targets = [s for s in self.sessions.values() if s.state != "DEAD"]
 
